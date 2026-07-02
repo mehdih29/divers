@@ -38,11 +38,9 @@ def get_latest_snapshot(registry_dir: str) -> Path | None:
     return latest
 
 
+
+
 def parse_snapshot(snapshot_path: Path) -> dict:
-    """
-    Parse le snapshot N.json.
-    Retourne { source_path: offset }
-    """
     offsets = {}
 
     if not snapshot_path:
@@ -54,13 +52,22 @@ def parse_snapshot(snapshot_path: Path) -> dict:
             return offsets
 
         try:
-            # Le snapshot est un JSON array [ {k, v}, {k, v}, ... ]
             entries = json.loads(content)
             for entry in entries:
                 source = entry.get("v", {}).get("meta", {}).get("source")
-                offset = entry.get("v", {}).get("cursor", {}).get("offset")
-                if source and offset is not None:
+                cursor = entry.get("v", {}).get("cursor")
+
+                # ── Handle None cursor ──
+                if cursor is None:
+                    offset = 0        # fichier détecté mais pas encore lu
+                else:
+                    offset = cursor.get("offset")
+                    if offset is None:
+                        offset = 0    # cursor présent mais offset absent
+
+                if source:
                     offsets[source] = offset
+
         except json.JSONDecodeError as e:
             log.error(f"Failed to parse snapshot: {e}")
 
@@ -69,13 +76,8 @@ def parse_snapshot(snapshot_path: Path) -> dict:
 
 
 def parse_wal(registry_dir: str, base_offsets: dict) -> dict:
-    """
-    Rejoue log.json par-dessus le snapshot.
-    Met à jour / supprime les entrées selon les ops du WAL.
-    Retourne l'état final { source_path: offset }
-    """
-    offsets   = base_offsets.copy()
-    wal_path  = Path(registry_dir) / "log.json"
+    offsets  = base_offsets.copy()
+    wal_path = Path(registry_dir) / "log.json"
 
     if not wal_path.exists():
         log.warning("log.json not found — using snapshot only")
@@ -92,15 +94,21 @@ def parse_wal(registry_dir: str, base_offsets: dict) -> dict:
                 entry  = json.loads(line)
                 op     = entry.get("op")
                 source = entry.get("v", {}).get("meta", {}).get("source")
-                offset = entry.get("v", {}).get("cursor", {}).get("offset")
-                key    = entry.get("k", "")
+                cursor = entry.get("v", {}).get("cursor")
 
-                if op == "set" and source and offset is not None:
+                # ── Handle None cursor ──
+                if cursor is None:
+                    offset = 0
+                else:
+                    offset = cursor.get("offset")
+                    if offset is None:
+                        offset = 0
+
+                if op == "set" and source:
                     offsets[source] = offset
                     wal_updates += 1
 
                 elif op == "remove" and source:
-                    # Fichier supprimé du registre — clean_removed
                     offsets.pop(source, None)
                     wal_updates += 1
 
@@ -109,7 +117,6 @@ def parse_wal(registry_dir: str, base_offsets: dict) -> dict:
 
     log.info(f"WAL replayed: {wal_updates} updates applied")
     return offsets
-
 
 def build_registry(registry_dir: str) -> dict:
     """
@@ -149,15 +156,23 @@ def check_completeness(files_dir: str, registry_dir: str):
     partially_read = []
     not_started    = []
 
+    # In check_completeness()
     for filepath, size in file_sizes.items():
         offset = registry.get(filepath)
 
         if offset is None:
+        # Filebeat has never seen this file
             not_started.append({
                 "file"   : filepath,
                 "size"   : size,
-                "offset" : 0,
-                "missing": size
+                "status" : "not_detected"    # ← never in registry
+            })
+        elif offset == 0 and size > 0:
+            # Filebeat detected it but cursor is null → pending
+            not_started.append({
+                "file"   : filepath,
+                "size"   : size,
+                "status" : "detected_pending"  # ← in registry, cursor=null
             })
         elif offset < size:
             partially_read.append({
